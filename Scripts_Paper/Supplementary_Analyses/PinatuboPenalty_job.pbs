@@ -1,0 +1,45 @@
+#!/bin/bash
+#PBS -N pinatubo_penalty
+#PBS -A UMCP0021
+#PBS -q main
+#PBS -j oe
+#PBS -k eod
+#PBS -m abe
+#PBS -l walltime=01:00:00
+#PBS -l select=1:ncpus=16:mpiprocs=16:mem=120GB
+#PBS -l job_priority=premium
+
+set -euo pipefail
+
+module load conda
+conda activate castle
+
+WORKDIR="/glade/u/home/jhayron/Causality_CaStLe/PaperCausalBTs/Scripts_Paper/Supplementary_Analyses"
+cd "$WORKDIR"
+
+TRIALDIR="/glade/derecho/scratch/jhayron/DataCaStLeBTs/ResultsRevision1/pinatubo_final"
+TYPICALPOOL="/glade/derecho/scratch/jhayron/DataCaStLeBTs/ResultsRevision1/pinatubo_typical_fields"
+OUTDIR="/glade/derecho/scratch/jhayron/DataCaStLeBTs/ResultsRevision1/pinatubo_penalty_rerun"
+SCRIPT="PinatuboPenalty.py"
+LOGDIR="${OUTDIR}/logs"
+
+mkdir -p "${OUTDIR}" "${LOGDIR}"
+export TMPDIR="${SCRATCH}/tmp_${PBS_JOBID}"
+mkdir -p "${TMPDIR}"
+
+echo "========== JOB INFO =========="
+echo "date: $(date)"
+echo "jobid: ${PBS_JOBID}"
+echo "host: $(hostname)"
+echo "workdir: ${WORKDIR}"
+echo "outdir: ${OUTDIR}"
+echo "tmpdir: ${TMPDIR}"
+echo "=============================="
+
+python -u "${SCRIPT}" \
+  --trial-dir "${TRIALDIR}" \
+  --typical-field-pool "${TYPICALPOOL}" \
+  --outdir "${OUTDIR}" \
+  --n-workers 14 | tee -a "${LOGDIR}/run_${PBS_JOBID}.log"
+
+echo "Finished at: $(date)"

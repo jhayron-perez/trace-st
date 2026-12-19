@@ -120,9 +120,13 @@ def canonicalize_for_json(obj):
 # -----------------------------------------------------------------------------
 # Event fields and independent IBTrACS reference track
 # -----------------------------------------------------------------------------
-def load_debby_data(path_files_debby=PATH_FILES_DEBBY):
+def load_debby_data(path_files_debby=PATH_FILES_DEBBY, extra_inputs=None, vo_input=None):
+    """extra_inputs: list of (name, path, varname) appended after precip; vo_input: (path, varname) replacing the vorticity field."""
     var_tb = xr.open_dataset(f"{path_files_debby}/BT_anomalies_TC_argon.nc4").Tb
-    var_vo = xr.open_dataset(f"{path_files_debby}/Vo_anomalies_TC_500-700.nc4").vo
+    if vo_input is None:
+        var_vo = xr.open_dataset(f"{path_files_debby}/Vo_anomalies_TC_500-700.nc4").vo
+    else:
+        var_vo = xr.open_dataset(vo_input[0])[vo_input[1]]
     var_pr = xr.open_dataset(f"{path_files_debby}/P_anomalies_TC_argon2.nc4").precipitation
 
     # Select the precipitation hour coordinate matching each valid timestamp.
@@ -138,9 +142,17 @@ def load_debby_data(path_files_debby=PATH_FILES_DEBBY):
     var_vo = var_vo.assign_coords(time=var_vo.time.dt.round("1H"))
     var_pr = var_pr.assign_coords(time=var_pr.time.dt.round("1H"))
 
+    extras, extra_names = [], []
+    for name, path, varname in (extra_inputs or []):
+        da = xr.open_dataset(path)[varname]
+        da = da.rename({k: v for k, v in {"latitude": "lat", "longitude": "lon"}.items() if k in da.dims})
+        da = da.assign_coords(time=da.time.dt.round("1H"))
+        extras.append(da)
+        extra_names.append(str(name))
+
     full_data = xr.concat(
-        [var_tb, var_vo, var_pr],
-        dim=xr.IndexVariable("var", ["Tb", "vo", "precip"]),
+        [var_tb, var_vo, var_pr] + extras,
+        dim=xr.IndexVariable("var", ["Tb", "vo", "precip"] + extra_names),
     )
     full_data = full_data.assign_coords(lon=(full_data.lon % 360)).sortby("lon")
     return full_data
@@ -182,8 +194,13 @@ def load_debby_observed_track(
     )
 
 
-def build_case_debby():
-    full_data = load_debby_data()
+def _decoy_extra_names():
+    from trace_st import decoy as _decoy
+    return _decoy.extra_names()
+
+
+def build_case_debby(extra_inputs=None, vo_input=None):
+    full_data = load_debby_data(extra_inputs=extra_inputs, vo_input=vo_input)
     obs_track = load_debby_observed_track()
 
     params_base = dict(
@@ -228,7 +245,8 @@ def build_case_debby():
         params_base=params_base,
         event_lat=EVENT_LAT_DEBBY,
         event_lon_0360=EVENT_LON_DEBBY % 360.0,
-        var_names=list(full_data["var"].values),
+        var_names=list(full_data["var"].values) + (["DECOY"] + _decoy_extra_names() if os.environ.get("TST_DEBBY_DECOY") else []),
+        **({"decoy_pool": os.environ["TST_DEBBY_DECOY"]} if os.environ.get("TST_DEBBY_DECOY") else {}),
         observed_track=obs_track,
     )
 
@@ -360,11 +378,17 @@ def run_ensemble(case, params, M=30, seed=SEARCH_SEED):
         p["starting_lat"] = float(case["event_lat"])
         p["starting_lon"] = float(case["event_lon_0360"])
 
-        np.random.seed(int(rng_local.integers(0, 2_000_000_000)))
+        member_seed = int(rng_local.integers(0, 2_000_000_000))
+        np.random.seed(member_seed)
+        p["seed"] = member_seed  # seeds the cluster selection in run_track
         t0 = time.perf_counter()
 
         try:
-            centers, parents, out = run_one_track(case["full_data"], p, case["date_end"])
+            fd_m = case["full_data"]
+            if case.get("decoy_pool"):  # member m appends realization m of the decoy pool
+                from trace_st import decoy as _decoy
+                fd_m = _decoy.with_decoy(fd_m, case["decoy_pool"], m)
+            centers, parents, out = run_one_track(fd_m, p, case["date_end"])
             ok = True
             err = ""
         except Exception as e:
@@ -564,14 +588,10 @@ def _integrated_density_by_parent(
     density_steps_by_parent=None,
 ):
     if density_steps_by_parent is None or start_step is None or end_step_exclusive is None:
-        return {
-            1: float(np.nansum(density_by_parent[1])),
-            2: float(np.nansum(density_by_parent[2])),
-            3: float(np.nansum(density_by_parent[3])),
-        }
+        return {p: float(np.nansum(density_by_parent[p])) for p in sorted(density_by_parent)}
 
     out = {}
-    for p in [1, 2, 3]:
+    for p in sorted(density_by_parent):
         dens = np.zeros_like(density_by_parent[p], dtype=float)
         for step_i, arr in density_steps_by_parent[p]:
             if step_i >= start_step and step_i < end_step_exclusive:
@@ -596,14 +616,11 @@ def summarize_ensemble_debby(
     box_size = float(params["box_size"])
     dt_hours = get_timeres_hours(params["timeres"])
 
-    density_by_parent = {
-        1: np.zeros(shape2d, dtype=float),
-        2: np.zeros(shape2d, dtype=float),
-        3: np.zeros(shape2d, dtype=float),
-    }
-    density_steps_by_parent = {1: [], 2: [], 3: []}
+    var_ids = list(range(1, len(case["var_names"]) + 1))  # [1, 2, 3] for the paper case
+    density_by_parent = {p: np.zeros(shape2d, dtype=float) for p in var_ids}
+    density_steps_by_parent = {p: [] for p in var_ids}
 
-    end_parent_counts = {1: 0, 2: 0, 3: 0}
+    end_parent_counts = {p: 0 for p in var_ids}
     n_ok = 0
     rows = []
 
@@ -681,7 +698,7 @@ def summarize_ensemble_debby(
     total_end = sum(end_parent_counts.values())
     end_parent_frac = {
         p: (end_parent_counts[p] / total_end if total_end > 0 else np.nan)
-        for p in [1, 2, 3]
+        for p in var_ids
     }
 
     density_full = _integrated_density_by_parent(
@@ -1065,8 +1082,8 @@ def filter_pending_trials(all_jobs, completed_ids):
 # -----------------------------------------------------------------------------
 # Evaluate one physically admissible parameter configuration
 # -----------------------------------------------------------------------------
-def evaluate_trial_debby(trial_id, trial, ensemble_size=30, seed=SEARCH_SEED):
-    case = build_case_debby()
+def evaluate_trial_debby(trial_id, trial, ensemble_size=30, seed=SEARCH_SEED, extra_inputs=None, vo_input=None):
+    case = build_case_debby(extra_inputs=extra_inputs, vo_input=vo_input)
     params = build_params_from_trial_debby(trial, case)
 
     ensemble_out = run_ensemble(
@@ -1111,7 +1128,7 @@ def evaluate_trial_debby(trial_id, trial, ensemble_size=30, seed=SEARCH_SEED):
 # -----------------------------------------------------------------------------
 # Multiprocessing wrapper for one parameter configuration
 # -----------------------------------------------------------------------------
-def evaluate_trial_worker(job, ensemble_size=30, seed=SEARCH_SEED):
+def evaluate_trial_worker(job, ensemble_size=30, seed=SEARCH_SEED, extra_inputs=None, vo_input=None):
     trial_id, trial = job
     t0 = time.perf_counter()
 
@@ -1121,6 +1138,8 @@ def evaluate_trial_worker(job, ensemble_size=30, seed=SEARCH_SEED):
             trial=trial,
             ensemble_size=ensemble_size,
             seed=seed,
+            extra_inputs=extra_inputs,
+            vo_input=vo_input,
         )
 
         trial_row = out["trial_row"]
@@ -1220,11 +1239,27 @@ def parse_args():
     parser.add_argument("--ensemble-size", type=int, default=30, help="Ensemble members per trial")
     parser.add_argument("--seed", type=int, default=SEARCH_SEED, help="Search seed")
     parser.add_argument("--flush-every", type=int, default=10, help="Write snapshot every N completed trials")
+    parser.add_argument("--trial-ids", type=int, nargs="+", default=None,
+                        help="Run only these trial ids (configurations are still drawn for all --n-trials)")
+    parser.add_argument("--force-prob-rule", type=str, default=None, choices=["linear", "softmax"],
+                        help="Set prob_rule on every drawn configuration after the draws (draws unchanged)")
+    parser.add_argument("--vo-input", type=str, default=None,
+                        help="Replace the vorticity field: PATH:VARNAME (default: FilesDebby/Vo_anomalies_TC_500-700.nc4)")
+    parser.add_argument("--extra-inputs", type=str, nargs="+", default=None,
+                        help="Extra variables NAME=PATH:VARNAME appended after precip")
+    parser.add_argument("--decoy-pool", type=str, default=None,
+                        help="Directory with decoy_00.nc ...: member m appends realization m as the last candidate variable DECOY")
+    parser.add_argument("--decoy-extra", type=str, default=None,
+                        help="DIR|DRAW|N: N extra typical fields X01.. from DIR/drawDD/x_JJ.nc appended after DECOY (same for every member)")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    if args.decoy_extra:
+        os.environ["TST_DECOY_EXTRA"] = str(args.decoy_extra)  # inherited by the pool workers
+    if args.decoy_pool:
+        os.environ["TST_DEBBY_DECOY"] = str(args.decoy_pool)  # inherited by the pool workers
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1242,6 +1277,19 @@ def main():
     summary_path = outdir / "run_summary.json"
 
     all_jobs = build_debby_jobs(n_trials=args.n_trials, seed=args.seed)
+    if args.trial_ids is not None:
+        all_jobs = [j for j in all_jobs if int(j[0]) in set(args.trial_ids)]
+    if args.force_prob_rule:
+        for _, trial in all_jobs:
+            trial["prob_rule"] = args.force_prob_rule
+    extra_inputs = None
+    if args.extra_inputs:
+        extra_inputs = []
+        for item in args.extra_inputs:
+            name, rest = item.split("=", 1)
+            path, varname = rest.rsplit(":", 1)
+            extra_inputs.append((name, path, varname))
+    vo_input = None if args.vo_input is None else tuple(args.vo_input.rsplit(":", 1))
 
     completed_ids, existing_job_rows = load_completed_trial_ids(jobs_jsonl)
     pending_jobs = filter_pending_trials(all_jobs, completed_ids)
@@ -1251,6 +1299,7 @@ def main():
     meta = {
         "case_name": "debby",
         "seed": int(args.seed),
+        **({"decoy_pool": str(args.decoy_pool)} if args.decoy_pool else {}),
         "n_trials": int(args.n_trials),
         "n_workers": int(args.n_workers),
         "ensemble_size": int(args.ensemble_size),
@@ -1322,6 +1371,8 @@ def main():
                 job,
                 args.ensemble_size,
                 args.seed,
+                extra_inputs,
+                vo_input,
             )
             for job in pending_jobs
         ]

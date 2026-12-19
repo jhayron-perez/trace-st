@@ -521,7 +521,9 @@ def run_ensemble(case, base_params, M=20, seed=123):
         p["starting_lat"] = float(case["event"][0])
         p["starting_lon"] = float(case["event"][1])
 
-        np.random.seed(int(rng_local.integers(0, 2_000_000_000)))
+        member_seed = int(rng_local.integers(0, 2_000_000_000))
+        np.random.seed(member_seed)
+        p["seed"] = member_seed  # seeds the cluster selection in run_track
         t0 = time.perf_counter()
 
         try:
@@ -1169,8 +1171,11 @@ def save_ensemble_bundle(bundle, bundles_dir: Path):
 # -----------------------------------------------------------------------------
 # Evaluate one method/configuration across all mixture strengths
 # -----------------------------------------------------------------------------
-def evaluate_trial_across_alphas_full(method, trial_id, trial, alpha_grid=ALPHA_MIX_GRID, M=20, seed=SEARCH_SEED):
+def evaluate_trial_across_alphas_full(method, trial_id, trial, alpha_grid=ALPHA_MIX_GRID, M=20, seed=SEARCH_SEED,
+                                      strength_mode="native"):
     params = build_params_from_trial_multivar(method, trial)
+    if strength_mode != "native":
+        params["strength_mode"] = str(strength_mode)
 
     rows_alpha = []
     rows_members = []
@@ -1306,7 +1311,7 @@ def evaluate_trial_across_alphas_full(method, trial_id, trial, alpha_grid=ALPHA_
 # -----------------------------------------------------------------------------
 # Multiprocessing wrapper for one method/configuration
 # -----------------------------------------------------------------------------
-def evaluate_trial_worker(job, alpha_grid=ALPHA_MIX_GRID, M=20, seed=SEARCH_SEED):
+def evaluate_trial_worker(job, alpha_grid=ALPHA_MIX_GRID, M=20, seed=SEARCH_SEED, strength_mode="native"):
     method, trial_id, trial = job
     t0 = time.perf_counter()
 
@@ -1318,6 +1323,7 @@ def evaluate_trial_worker(job, alpha_grid=ALPHA_MIX_GRID, M=20, seed=SEARCH_SEED
             alpha_grid=alpha_grid,
             M=M,
             seed=seed,
+            strength_mode=strength_mode,
         )
 
         trial_row = out["trial_row"]
@@ -1406,6 +1412,12 @@ def parse_args():
     parser.add_argument("--ensemble-size", type=int, default=20, help="Ensemble members per alpha_mix")
     parser.add_argument("--seed", type=int, default=SEARCH_SEED, help="Search seed")
     parser.add_argument("--flush-every", type=int, default=5, help="Write snapshot every N completed jobs")
+    parser.add_argument("--methods", type=str, nargs="+", default=None,
+                        help="Subset of methods to run (default: all); configurations are drawn for all methods first")
+    parser.add_argument("--force-prob-rule", type=str, default=None, choices=["linear", "softmax"],
+                        help="Set prob_rule on every drawn configuration after the draws (draws and ids unchanged)")
+    parser.add_argument("--strength-mode", type=str, default="native", choices=["native", "refit"],
+                        help="Link-strength definition passed to run_track")
     return parser.parse_args()
 
 
@@ -1433,6 +1445,11 @@ def main():
         n_trials_per_method=args.trials_per_method,
         seed=args.seed,
     )
+    if args.methods is not None:
+        all_jobs = [j for j in all_jobs if j[0] in set(args.methods)]
+    if args.force_prob_rule:
+        for _, _, trial in all_jobs:
+            trial["prob_rule"] = args.force_prob_rule
 
     completed_keys, existing_job_rows = load_completed_job_keys(jobs_jsonl)
     pending_jobs = filter_pending_jobs(all_jobs, completed_keys)
@@ -1443,6 +1460,8 @@ def main():
     meta = {
         "seed": int(args.seed),
         "methods": METHODS,
+        **({} if args.methods is None else {"methods_run": args.methods}),
+        "strength_mode": args.strength_mode,
         "trials_per_method": int(args.trials_per_method),
         "n_workers": int(args.n_workers),
         "ensemble_size": int(args.ensemble_size),
@@ -1529,6 +1548,7 @@ def main():
                 ALPHA_MIX_GRID,
                 args.ensemble_size,
                 args.seed,
+                args.strength_mode,
             )
             for job in pending_jobs
         ]

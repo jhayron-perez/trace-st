@@ -17,7 +17,7 @@ conda activate castle
 WORKDIR="/glade/u/home/jhayron/Causality_CaStLe/PaperCausalBTs/Scripts_Paper"
 cd "$WORKDIR"
 
-OUTDIR="/glade/derecho/scratch/jhayron/DataCaStLeBTs/ResultsDebby/hp_search_v2"
+OUTDIR="/glade/derecho/scratch/jhayron/DataCaStLeBTs/ResultsDebby/hp_search_extra_vars"
 SCRIPT="5_DebbyRuns.py"
 LOGDIR="${OUTDIR}/logs"
 
@@ -39,6 +39,12 @@ python -u "${SCRIPT}" \
   --n-trials 300 \
   --n-workers 120 \
   --ensemble-size 30 \
-  --flush-every 10 | tee -a "${LOGDIR}/run_${PBS_JOBID}.log"
+  --flush-every 10 \
+  --force-prob-rule linear \
+  --vo-input /glade/derecho/scratch/jhayron/DataCaStLeBTs/FilesDebby/vo500700_2006_rebuilt.nc:vo \
+  --extra-inputs CAPE=/glade/derecho/scratch/jhayron/DataCaStLeBTs/FilesDebby/cape_2006.nc:cape \
+                 DIV200=/glade/derecho/scratch/jhayron/DataCaStLeBTs/FilesDebby/d200_2006.nc:d \
+                 MSLP=/glade/derecho/scratch/jhayron/DataCaStLeBTs/FilesDebby/msl_2006.nc:msl \
+  --decoy-pool /glade/derecho/scratch/jhayron/DataCaStLeBTs/FilesDebby/decoy_pool | tee -a "${LOGDIR}/run_${PBS_JOBID}.log"
 
 echo "Finished at: $(date)"

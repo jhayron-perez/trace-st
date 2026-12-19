@@ -36,9 +36,19 @@ def get_mcastle_box(
     child_variable: Optional[int] = None,
     cd_method: str = "pcmci",
     cd_kwargs: Optional[Dict[str, Any]] = None,
+    strength_mode: str = "native",
 ):
     """
     Run M-CaStLe in a box centered at (lat,lon) for a list of variables.
+
+    strength_mode : {"native", "refit", "effect"}
+        "native" (default, original behavior): link strengths as returned by the engine.
+        "refit": keep the engine's selected parents, replace their strengths with
+        standardized least-squares refit coefficients (mcastle.refit_link_strengths).
+        "effect" (opt-in): signed average effect on the standardized child of a +1 SD
+        intervention on the parent (mcastle.effect_link_strengths); linear estimator (= "refit") when the
+        CI test is linear (ParCorr/RobustParCorr) or the engine is not PCMCI, k-NN regression otherwise.
+        cd_kwargs may carry "effect_estimator" ("auto"|"linear"|"knn") and "effect_knn_k" (popped before the engine call).
 
     Parameters
     ----------
@@ -52,6 +62,7 @@ def get_mcastle_box(
     datacastlebox = get_data_mcastle(center, box_size, data_list)
 
     cd_kwargs = {} if cd_kwargs is None else dict(cd_kwargs)
+    effect_opts = {k: cd_kwargs.pop(k) for k in ("effect_estimator", "effect_knn_k") if k in cd_kwargs}
     cd_method = str(cd_method).lower()
 
     if cd_method in ("pcmci", "pc", "mv_castle_pc"):
@@ -131,6 +142,27 @@ def get_mcastle_box(
     else:
         raise ValueError(f"Unknown cd_method='{cd_method}'. Use 'pcmci' or 'dynotears'.")
 
+    if strength_mode == "refit":
+        learned_stencil_vals = mcastle.refit_link_strengths(
+            datacastlebox, learned_stencil_graph, learned_stencil_vals,
+            radius=int(radius), y_ascending=bool(kwargs.get("y_ascending", True)),
+            dependencies_wrap=bool(kwargs.get("dependencies_wrap", False)),
+            child_variable=child_variable,
+        )
+    elif strength_mode == "effect":
+        est = str(effect_opts.get("effect_estimator", "auto"))
+        if est == "auto":
+            cit = kwargs.get("cond_ind_test") if cd_method in ("pcmci", "pc", "mv_castle_pc") else None
+            est = "linear" if (cit is None or type(cit).__name__ in ("ParCorr", "RobustParCorr")) else "knn"
+        learned_stencil_vals = mcastle.effect_link_strengths(
+            datacastlebox, learned_stencil_graph, learned_stencil_vals,
+            radius=int(radius), y_ascending=bool(kwargs.get("y_ascending", True)),
+            dependencies_wrap=bool(kwargs.get("dependencies_wrap", False)),
+            child_variable=child_variable, estimator=est, knn_k=effect_opts.get("effect_knn_k"),
+        )
+    elif strength_mode != "native":
+        raise ValueError(f"strength_mode must be 'native', 'refit' or 'effect', got {strength_mode!r}")
+
     # --- split into per-(parent,child) blocks like before ---
     stencil_size = (2 * int(radius) + 1) ** 2
     n_vars = learned_stencil_graph.shape[0] // stencil_size
@@ -157,8 +189,14 @@ def run_track(
     date_end=None,
     return_debug: bool = True,
     return_cluster_summaries: bool = True,
+    rng: Optional[np.random.Generator] = None,
 ):
     """Run TraCE-ST back-trajectory.
+
+    rng : optional np.random.Generator used for Monte Carlo cluster selection.
+        If None and params["seed"] is set, a Generator is built from that seed.
+        If both are None, selection uses a fresh unseeded Generator per step
+        (original behavior).
 
     Key rule (UPDATED):
     - Movement is chosen by directional clustering.
@@ -184,6 +222,16 @@ def run_track(
     montecarlo = bool(params.get("montecarlo", False))
     beta_softmax = params.get("beta_softmax", 100.0)
     beta_softmax = 100.0 if beta_softmax is None else float(beta_softmax)
+    prob_rule = str(params.get("prob_rule", "linear"))
+    strength_mode = str(params.get("strength_mode", "native"))
+    # winner grouping; "dbscan" = original code path
+    grouping = str(params.get("grouping", "dbscan"))
+    if grouping not in ("dbscan", "strongest", "variable_sign", "sectors8", "kmeans"):
+        raise ValueError(f"params['grouping'] must be dbscan/strongest/variable_sign/sectors8/kmeans, got {grouping!r}")
+    kmeans_seed = params.get("kmeans_seed", params.get("seed", None))
+    kmeans_seed = 0 if kmeans_seed is None else int(kmeans_seed)
+    if rng is None and params.get("seed", None) is not None:
+        rng = np.random.default_rng(int(params["seed"]))
 
     # Directional clustering knobs
     eps_dbscan = float(params.get("eps_dbscan", 0.5))
@@ -307,6 +355,7 @@ def run_track(
                 child_variable=current_child,
                 cd_method=cd_method,
                 cd_kwargs=cd_kwargs,
+                strength_mode=strength_mode,
             )
         except ValueError as e:
             if "No valid reference point" in str(e):
@@ -340,7 +389,7 @@ def run_track(
         # ---- MOVEMENT + CHILD UPDATE
         current_lat, current_lon = current_center
 
-        if not averaging_winners:
+        if (not averaging_winners) or grouping == "strongest":
             # fallback mode: use strongest edge for both movement + child
             winner = list_candidates.sort_values("causal_value_abs", ascending=False).iloc[0]
             pos_winner = int(winner.position[0]) % stencil_size  # localize just in case
@@ -366,11 +415,14 @@ def run_track(
                 min_samples=min_samples_dbscan,
                 montecarlo=montecarlo,
                 beta_softmax=beta_softmax,
+                prob_rule=prob_rule,
+                rng=rng,
                 prefer_sign=prefer_sign,
                 alpha=alpha,
                 score_mode=score_mode,
                 gamma=gamma,
-                winner_summary=winner_summary
+                winner_summary=winner_summary,
+                **({} if grouping == "dbscan" else dict(grouping=grouping, kmeans_seed=kmeans_seed)),
             )
 
             # 2) set child = parent of the chosen (sign, cluster)

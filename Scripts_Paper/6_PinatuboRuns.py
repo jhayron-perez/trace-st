@@ -56,6 +56,8 @@ SEARCH_SEED = 11
 # -----------------------------------------------------------------------------
 PATH_FILES_PINATUBO = "/glade/derecho/scratch/jhayron/DataCaStLeBTs/Sandia"
 PINATUBO_VAR_NAMES = ["TMSO201", "BURDENSO401", "TMH2SO401", "AEROD_v"]
+# Optional extra variables (--extra-vars) are read from this directory, same file layout
+PATH_FILES_E3SM_EXTRA = "/glade/derecho/scratch/jhayron/DataCaStLeBTs/E3SM_SPA_full"
 
 EVENT_LAT_PINATUBO = 15.0
 EVENT_LON_PINATUBO = -160.0
@@ -155,11 +157,16 @@ def load_pinatubo_data(
     var_names=PINATUBO_VAR_NAMES,
     dlat=RES_PINATUBO,
     dlon=RES_PINATUBO,
+    extra_vars=None,
 ):
     vars_list = []
     for var in var_names:
         da = xr.open_dataset(f"{path_files_pinatubo}/{var}_199101_199112.nc")[var]
         vars_list.append(da)
+    for var in (extra_vars or []):
+        da = xr.open_dataset(f"{PATH_FILES_E3SM_EXTRA}/{var}_199101_199112.nc")[var]
+        vars_list.append(da)
+    var_names = list(var_names) + list(extra_vars or [])
 
     full_data = xr.concat(vars_list, dim="var").transpose("var", "lat", "lon", "time")
     full_data = full_data.assign_coords(var=var_names)
@@ -185,7 +192,8 @@ def load_pinatubo_data(
 
 
 def build_case_pinatubo():
-    full_data = load_pinatubo_data()
+    extra = [x for x in os.environ.get("TST_PINATUBO_EXTRA", "").split(",") if x] or None
+    full_data = load_pinatubo_data(extra_vars=extra)
 
     params_base = dict(
         timeres="1d",
@@ -222,7 +230,7 @@ def build_case_pinatubo():
         ),
     )
 
-    return dict(
+    case = dict(
         case_name="pinatubo",
         full_data=full_data,
         date_end=DATE_END_PINATUBO,
@@ -233,6 +241,11 @@ def build_case_pinatubo():
         volcano_lon_0360=VOLCANO_LON_PINATUBO % 360.0,
         var_names=list(full_data["var"].values),
     )
+    if os.environ.get("TST_PINATUBO_DECOY"):  # member m appends realization m of the decoy pool
+        from trace_st import decoy as _decoy
+        case["decoy_pool"] = os.environ["TST_PINATUBO_DECOY"]
+        case["var_names"] = case["var_names"] + [_decoy.DECOY_NAME] + _decoy.extra_names()
+    return case
 
 
 # -----------------------------------------------------------------------------
@@ -361,11 +374,17 @@ def run_ensemble(case, params, M=30, seed=SEARCH_SEED):
         p["starting_lat"] = float(case["event_lat"])
         p["starting_lon"] = float(case["event_lon_0360"])
 
-        np.random.seed(int(rng_local.integers(0, 2_000_000_000)))
+        member_seed = int(rng_local.integers(0, 2_000_000_000))
+        np.random.seed(member_seed)
+        p["seed"] = member_seed  # seeds the cluster selection in run_track
         t0 = time.perf_counter()
 
         try:
-            centers, parents, out = run_one_track(case["full_data"], p, case["date_end"])
+            fd_m = case["full_data"]
+            if case.get("decoy_pool"):  # member m appends realization m of the decoy pool
+                from trace_st import decoy as _decoy
+                fd_m = _decoy.with_decoy(fd_m, case["decoy_pool"], m)
+            centers, parents, out = run_one_track(fd_m, p, case["date_end"])
             ok = True
             err = ""
         except Exception as e:
@@ -512,7 +531,7 @@ def summarize_ensemble_pinatubo(
     box_size = float(params["box_size"])
     dt_days = get_timeres_days(params["timeres"])
 
-    parent_ids = [1, 2, 3, 4]
+    parent_ids = list(range(1, len(case["var_names"]) + 1))  # [1, 2, 3, 4] for the paper case
     density_by_parent = {p: np.zeros(shape2d, dtype=float) for p in parent_ids}
     density_steps_by_parent = {p: [] for p in parent_ids}
 
@@ -826,6 +845,11 @@ def summarize_trial_pinatubo(case, trial_id, params, summary):
         "density_range_dominant_parent": summary["density_range_dominant_parent"],
         "density_range_dominant_var": summary["density_range_dominant_var"],
     }
+    for p in range(5, len(case["var_names"]) + 1):  # added variables only (absent in the paper case)
+        nm = case["var_names"][p - 1]
+        row[f"pct_traj_ended_on_{nm}"] = summary["end_parent_frac"].get(p, np.nan)
+        for key in ("density_full", "density_full_frac", "density_range", "density_range_frac"):
+            row[f"{key}::{nm}"] = summary[key][p]
     return row
 
 # -----------------------------------------------------------------------------
@@ -1167,11 +1191,27 @@ def parse_args():
     parser.add_argument("--ensemble-size", type=int, default=30, help="Ensemble members per trial")
     parser.add_argument("--seed", type=int, default=SEARCH_SEED, help="Search seed")
     parser.add_argument("--flush-every", type=int, default=10, help="Write snapshot every N completed trials")
+    parser.add_argument("--extra-vars", type=str, nargs="+", default=None,
+                        help="Extra variables appended after the paper variables (files in PATH_FILES_E3SM_EXTRA)")
+    parser.add_argument("--trial-ids", type=int, nargs="+", default=None,
+                        help="Run only these trial ids (configurations are still drawn for all --n-trials)")
+    parser.add_argument("--force-prob-rule", type=str, default=None, choices=["linear", "softmax"],
+                        help="Set prob_rule on every drawn configuration after the draws (draws unchanged)")
+    parser.add_argument("--decoy-pool", type=str, default=None,
+                        help="Directory with decoy_00.nc ...: member m appends realization m as the last candidate variable DECOY")
+    parser.add_argument("--decoy-extra", type=str, default=None,
+                        help="DIR|DRAW|N: N extra typical fields X01.. from DIR/drawDD/x_JJ.nc appended after DECOY (same for every member)")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    if args.extra_vars:
+        os.environ["TST_PINATUBO_EXTRA"] = ",".join(args.extra_vars)  # inherited by the pool workers
+    if args.decoy_extra:
+        os.environ["TST_DECOY_EXTRA"] = str(args.decoy_extra)
+    if args.decoy_pool:
+        os.environ["TST_PINATUBO_DECOY"] = str(args.decoy_pool)
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1189,6 +1229,11 @@ def main():
     summary_path = outdir / "run_summary.json"
 
     all_jobs = build_pinatubo_jobs(n_trials=args.n_trials, seed=args.seed)
+    if args.trial_ids is not None:
+        all_jobs = [j for j in all_jobs if int(j[0]) in set(args.trial_ids)]
+    if args.force_prob_rule:
+        for _, trial in all_jobs:
+            trial["prob_rule"] = args.force_prob_rule
 
     completed_ids, existing_job_rows = load_completed_trial_ids(jobs_jsonl)
     pending_jobs = filter_pending_trials(all_jobs, completed_ids)
@@ -1198,6 +1243,8 @@ def main():
     meta = {
         "case_name": "pinatubo",
         "seed": int(args.seed),
+        **({"extra_vars": list(args.extra_vars)} if args.extra_vars else {}),
+        **({"decoy_pool": str(args.decoy_pool)} if args.decoy_pool else {}),
         "n_trials": int(args.n_trials),
         "n_workers": int(args.n_workers),
         "ensemble_size": int(args.ensemble_size),

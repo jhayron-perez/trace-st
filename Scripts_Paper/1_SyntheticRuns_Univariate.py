@@ -624,7 +624,7 @@ def filter_pending_jobs(all_jobs, completed_keys):
 # -----------------------------------------------------------------------------
 # One independent hyperparameter evaluation
 # -----------------------------------------------------------------------------
-def evaluate_job(job):
+def evaluate_job(job, strength_mode="native", grouping="dbscan"):
     method, trial_id, trial = job
     t0 = time.perf_counter()
 
@@ -662,6 +662,11 @@ def evaluate_job(job):
         pbase["snap_to_grid"] = False
         pbase["averaging_winners"] = True
         pbase["verbose"] = False
+
+        if strength_mode != "native":
+            pbase["strength_mode"] = str(strength_mode)
+        if grouping != "dbscan":
+            pbase["grouping"] = str(grouping)
 
         if method == "granger":
             pbase["cd_kwargs"]["lambda_a"] = trial["lambda_a"]
@@ -790,7 +795,30 @@ def parse_args():
     parser.add_argument("--n-workers", type=int, default=128, help="Parallel workers")
     parser.add_argument("--seed", type=int, default=SEARCH_SEED, help="Search seed")
     parser.add_argument("--flush-every", type=int, default=25, help="Write snapshot every N completed jobs")
+    parser.add_argument("--strength-mode", type=str, default="native", choices=["native", "refit"],
+                        help="Link-strength definition passed to run_track")
+    parser.add_argument("--grouping", type=str, default="dbscan",
+                        choices=["dbscan", "strongest", "variable_sign", "sectors8", "kmeans"],
+                        help="Winner grouping passed to run_track (default dbscan)")
+    parser.add_argument("--methods", type=str, nargs="+", default=None, choices=["granger", "pcmci", "dynotears"],
+                        help="Subset of methods to run (default: all); configurations are drawn for all methods first")
+    parser.add_argument("--n-configs", type=int, default=None,
+                        help="Run only trial ids < N of each selected method (default: all)")
+    parser.add_argument("--trial-ids", type=str, default=None,
+                        help="Run only these trial ids: comma list or @FILE (one id per line)")
+    parser.add_argument("--force-prob-rule", type=str, default=None, choices=["linear", "softmax"],
+                        help="Set prob_rule on every drawn configuration after the draws (draws unchanged)")
     return parser.parse_args()
+
+
+def parse_trial_ids(spec):
+    if spec is None:
+        return None
+    if spec.startswith("@"):
+        txt = Path(spec[1:]).read_text().replace(",", "\n").split()
+    else:
+        txt = spec.replace(",", " ").split()
+    return sorted({int(x) for x in txt})
 
 
 def main():
@@ -806,6 +834,15 @@ def main():
     summary_path = outdir / "run_summary.json"
 
     all_jobs = build_jobs(n_per_method=args.trials_per_method, seed=args.seed)
+    if args.force_prob_rule:
+        all_jobs = [(m, i, {**t, "prob_rule": args.force_prob_rule}) for m, i, t in all_jobs]
+    trial_ids = parse_trial_ids(args.trial_ids)
+    all_jobs = [
+        j for j in all_jobs
+        if (args.methods is None or j[0] in args.methods)
+        and (args.n_configs is None or int(j[1]) < args.n_configs)
+        and (trial_ids is None or int(j[1]) in trial_ids)
+    ]
 
     completed_keys, existing_job_rows = load_completed_job_keys(jobs_jsonl)
     pending_jobs = filter_pending_jobs(all_jobs, completed_keys)
@@ -821,6 +858,11 @@ def main():
         "n_completed_jobs_found_at_start": len(completed_keys),
         "n_pending_jobs_at_start": len(pending_jobs),
         "methods": ["granger", "pcmci", "dynotears"],
+        "strength_mode": args.strength_mode,
+        **({} if args.grouping == "dbscan" else {"grouping": args.grouping}),
+        **({} if args.methods is None else {"methods_run": args.methods}),
+        **({} if args.n_configs is None else {"n_configs": args.n_configs}),
+        **({} if trial_ids is None else {"trial_ids": trial_ids}),
         "updated_at": pd.Timestamp.utcnow().isoformat(),
     }
     atomic_write_json(meta_path, meta)
@@ -875,7 +917,7 @@ def main():
     ctx = mp.get_context("spawn")
 
     with ProcessPoolExecutor(max_workers=args.n_workers, mp_context=ctx) as ex:
-        futures = [ex.submit(evaluate_job, job) for job in pending_jobs]
+        futures = [ex.submit(evaluate_job, job, args.strength_mode, args.grouping) for job in pending_jobs]
 
         for fut in as_completed(futures):
             result = fut.result()

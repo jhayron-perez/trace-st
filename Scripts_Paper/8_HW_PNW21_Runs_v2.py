@@ -106,11 +106,19 @@ def regrid_to_2p5(full_data: xr.DataArray) -> xr.DataArray:
     return full_data_2p5
 
 
-def build_case_pnw(var_combo: List[str] | None = None) -> dict:
+def build_case_pnw(var_combo: List[str] | None = None, extra_vars=None, extra_path=None) -> dict:
     if var_combo is None:
         var_combo = VAR_COMBOS[0]
 
     full_data = load_full_data_for_vars(var_combo)
+    if extra_vars:
+        # extra variables <extra_path>/<stem>_daily_anoms.nc, same anomaly recipe and window, appended last
+        if not extra_path:
+            raise ValueError("extra_vars needs extra_path")
+        ex = tst.data_io.load_full_data(path_files=str(extra_path), varstems=list(extra_vars),
+                                        list_names_vars=[s.upper() for s in extra_vars],
+                                        time_slice=TIME_SLICE, join="inner")
+        full_data = xr.concat([full_data, ex.transpose(*full_data.dims)], dim="var", join="inner")
     full_data = regrid_to_2p5(full_data)
 
     params_base = dict(
@@ -332,17 +340,28 @@ def run_ensemble_tracks(
     start_method="spawn",
     drop_failed=False,
     verbose=True,
+    seed=None,
+    decoy_pool=None,
 ):
     """
     Run an ensemble of TraCE-ST tracks in parallel.
+
+    seed : if not None, member i gets params["seed"] = seed + i, which seeds its cluster selection in run_track.
+    decoy_pool : if given, member i appends realization i of the pool as the last variable (DECOY).
     """
     if nproc is None:
         nproc = min(n_members, os.cpu_count() or 1)
 
-    args_list = [
-        (full_data, copy.deepcopy(params), date_end, i)
-        for i in range(n_members)
-    ]
+    args_list = []
+    for i in range(n_members):
+        p_i = copy.deepcopy(params)
+        if seed is not None:
+            p_i["seed"] = int(seed) + i
+        fd_i = full_data
+        if decoy_pool:
+            from trace_st import decoy as _decoy
+            fd_i = _decoy.with_decoy(full_data, decoy_pool, i)
+        args_list.append((fd_i, p_i, date_end, i))
 
     ctx = mp.get_context(start_method)
     with ctx.Pool(processes=nproc) as pool:
@@ -564,7 +583,8 @@ def summarize_ensemble_results(
     summary["median_steps"] = float(np.median(steps_arr))
     summary["min_steps"] = int(np.min(steps_arr))
     summary["max_steps"] = int(np.max(steps_arr))
-    summary["fraction_full_length"] = float(np.mean(steps_arr == params["n_steps_time"]))
+    # centers include the start point, so a full track has n_steps_time + 1 entries
+    summary["fraction_full_length"] = float(np.mean(steps_arr == params["n_steps_time"] + 1))
 
     # ---------- displacement from target event to final point ----------
     end_lats = np.array([c[-1, 0] for c in centers_ens if len(c) > 0], dtype=float)
@@ -878,12 +898,18 @@ def run_hyperparam_ensemble_search(
     windows=((0, 10), (10, 20), (20, 30)),
     window_labels=("days_1_10", "days_11_20", "days_21_30"),
     continue_if_exists=True,
+    seed=None,
+    decoy_pool=None,
 ):
     out_root = Path(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
 
     summary_rows = []
     full_data_run = case["full_data"]
+    full_data_members = full_data_run
+    if decoy_pool:  # the summaries use the grid and variable names of the array that includes the decoy (last variable)
+        from trace_st import decoy as _decoy
+        full_data_run = _decoy.with_decoy(full_data_run, decoy_pool, 0)
 
     for i, trial in enumerate(param_samples):
         run_id = int(trial.get("run_id", i))
@@ -908,7 +934,8 @@ def run_hyperparam_ensemble_search(
             print(f"params: {params_run}", flush=True)
 
         ensemble_results_all = run_ensemble_tracks(
-            full_data=full_data_run,
+            full_data=full_data_members,
+            decoy_pool=decoy_pool,
             params=params_run,
             date_end=case["date_end"],
             n_members=n_members,
@@ -916,6 +943,7 @@ def run_hyperparam_ensemble_search(
             start_method=start_method,
             drop_failed=False,
             verbose=verbose,
+            seed=None if seed is None else int(seed) + 1000 * run_id,
         )
 
         summary = summarize_ensemble_results(
@@ -968,14 +996,28 @@ def parse_args():
         action="store_true",
         help="Skip runs whose summary.json already exists",
     )
+    parser.add_argument("--extra-vars", type=str, nargs="+", default=None,
+                        help="Extra variables appended after the paper set (stems; files <extra-path>/<stem>_daily_anoms.nc)")
+    parser.add_argument("--extra-path", type=str, default=None, help="Directory of the --extra-vars files")
+    parser.add_argument("--run-ids", type=int, nargs="+", default=None,
+                        help="Run only these run ids (configurations are still drawn for all --n-trials)")
+    parser.add_argument("--force-prob-rule", type=str, default=None, choices=["linear", "softmax"],
+                        help="Set prob_rule on every drawn configuration after the draws (draws unchanged; "
+                             "linear also sets beta_softmax 0, as sample_pnw_trial does)")
+    parser.add_argument("--decoy-pool", type=str, default=None,
+                        help="Directory with decoy_00.nc ...: member m appends realization m as the last candidate variable DECOY")
+    parser.add_argument("--decoy-extra", type=str, default=None,
+                        help="DIR|DRAW|N: N extra typical fields X01.. from DIR/drawDD/x_JJ.nc appended after DECOY (same for every member)")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    if args.decoy_extra:
+        os.environ["TST_DECOY_EXTRA"] = str(args.decoy_extra)  # inherited by the workers
 
     print("Loading PNW21 data...", flush=True)
-    case = build_case_pnw()
+    case = build_case_pnw(**({} if not args.extra_vars else dict(extra_vars=args.extra_vars, extra_path=args.extra_path)))
     full_data_run = case["full_data"]
 
     print(full_data_run, flush=True)
@@ -986,6 +1028,13 @@ def main():
     print("Sampling hyperparameters...", flush=True)
     jobs = build_pnw_jobs(n_trials=args.n_trials, seed=args.seed)
     param_samples = [trial for _, trial in jobs]
+    if args.force_prob_rule:
+        for t in param_samples:
+            t["prob_rule"] = args.force_prob_rule
+            if args.force_prob_rule == "linear":
+                t["beta_softmax"] = 0.0
+    if args.run_ids is not None:
+        param_samples = [t for t in param_samples if int(t["run_id"]) in set(args.run_ids)]
 
     print(f"Number of hyperparameter samples: {len(param_samples)}", flush=True)
     print("First sample:", param_samples[0], flush=True)
@@ -1002,6 +1051,8 @@ def main():
         windows=((0, 10), (10, 20), (20, 30)),
         window_labels=("days_1_10", "days_11_20", "days_21_30"),
         continue_if_exists=args.continue_if_exists,
+        seed=args.seed,
+        **({"decoy_pool": args.decoy_pool} if args.decoy_pool else {}),
     )
 
     print("\nFinished.", flush=True)

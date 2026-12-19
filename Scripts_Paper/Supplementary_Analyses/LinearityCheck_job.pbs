@@ -1,0 +1,46 @@
+#!/bin/bash
+#PBS -N trace_linearity
+#PBS -A UMCP0021
+#PBS -q main
+#PBS -j oe
+#PBS -k eod
+#PBS -m abe
+#PBS -l walltime=02:00:00
+#PBS -l select=1:ncpus=32:mpiprocs=32:mem=120GB
+#PBS -l job_priority=premium
+
+set -euo pipefail
+
+module load conda
+conda activate castle
+
+WORKDIR="/glade/u/home/jhayron/Causality_CaStLe/PaperCausalBTs/Scripts_Paper/Supplementary_Analyses"
+cd "$WORKDIR"
+
+OUTDIR="/glade/derecho/scratch/jhayron/DataCaStLeBTs/ResultsRevision1/linearity_check_rerun"
+SCRIPT="LinearityCheck.py"
+LOGDIR="${OUTDIR}/logs"
+
+mkdir -p "${OUTDIR}" "${LOGDIR}"
+export TMPDIR="${SCRATCH}/tmp_${PBS_JOBID}"
+mkdir -p "${TMPDIR}"
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+
+echo "========== JOB INFO =========="
+echo "date: $(date)"
+echo "jobid: ${PBS_JOBID}"
+echo "host: $(hostname)"
+echo "workdir: ${WORKDIR}"
+echo "outdir: ${OUTDIR}"
+echo "tmpdir: ${TMPDIR}"
+echo "script: ${SCRIPT}"
+echo "=============================="
+
+python -u "${SCRIPT}" \
+  --outdir "${OUTDIR}" \
+  --n-steps 100 \
+  --nproc 32 | tee -a "${LOGDIR}/run_${PBS_JOBID}.log"
+
+echo "Finished at: $(date)"

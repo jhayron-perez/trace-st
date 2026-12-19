@@ -2830,12 +2830,21 @@ def _lasso_single_child_lag1(
     standardize: bool = True,
     refit_ridge: bool = True,
     ridge_alpha: float = 1e-2,
+    agl_group_size: int | None = None,   # not None => adaptive group lasso (see _agl_single_child_lag1)
+    agl_gamma: float = 1.0,
 ):
     """
     Fit sparse lag-1 parents for ONE child node using Lasso/ElasticNet,
     optionally refit Ridge on the selected support (post-lasso / debiasing).
     """
     import numpy as np
+
+    if agl_group_size is not None:
+        return _agl_single_child_lag1(
+            reduced_space, node_count=node_count, child_node=child_node, T=T, lambda_a=lambda_a,
+            dependence_threshold=dependence_threshold, group_size=agl_group_size, gamma=agl_gamma,
+            fit_intercept=fit_intercept,
+        )
 
     # # reshape back into (n_cells, T, node_count)
     # n_rows = reduced_space.shape[0]
@@ -2932,6 +2941,90 @@ def _lasso_single_child_lag1(
     return graph, val
 
     
+def _agl_fit(X, y, cols, blk, *, lam, gamma=1.0, ridge_init=1e-2, fit_intercept=False, max_iter=3000, tol=1e-7):
+    """Adaptive group lasso on columns `cols` of X; groups = variable blocks `blk` (stencil block of each parent).
+
+    On standardized columns Z:
+        min_b (1/2n) ||y - y0 - Z b||^2 + lam * sum_g a_g sqrt(p_g) ||b_g||_2,
+    with adaptive weights a_g = (||b_init,g|| / mean_g ||b_init,g||)^(-gamma) from a ridge initial fit
+    (penalty ridge_init, standardized), so the weights have mean ~1 and lam keeps the scale of lambda_a.
+    Solved by FISTA with group soft-thresholding (step 1/L, L = largest eigenvalue of Z'Z/n).
+    Returns (w full length, intercept) in original X units.
+    """
+    N = X.shape[1]
+    w_full = np.zeros(N)
+    if cols.size == 0:
+        return w_full, float(y.mean())
+    Xs = X[:, cols]; n = Xs.shape[0]
+    mu = Xs.mean(axis=0) if fit_intercept else np.zeros(cols.size)
+    sd = Xs.std(axis=0); sd[sd < 1e-12] = 1.0
+    Z = (Xs - mu) / sd
+    y0 = float(y.mean()) if fit_intercept else 0.0
+    yc = y - y0
+    g_of = np.asarray(blk)[cols]
+    groups = [np.where(g_of == g)[0] for g in np.unique(g_of)]
+    G = Z.T @ Z / n
+    b_init = np.linalg.solve(G + float(ridge_init) * np.eye(cols.size), Z.T @ yc / n)
+    nrm = np.array([np.linalg.norm(b_init[ix]) for ix in groups])
+    a = (np.maximum(nrm, 1e-12) / max(float(nrm.mean()), 1e-12)) ** (-float(gamma))
+    thr = float(lam) * a * np.sqrt([len(ix) for ix in groups])
+    L = float(np.linalg.eigvalsh(G)[-1]) if cols.size else 1.0
+    step = 1.0 / max(L, 1e-12)
+    Zty = Z.T @ yc / n
+    b = np.zeros(cols.size); zk = b.copy(); tk = 1.0
+    for _ in range(int(max_iter)):
+        u = zk - step * (G @ zk - Zty)
+        bn = np.zeros_like(u)
+        for ix, th in zip(groups, thr):
+            nu = np.linalg.norm(u[ix])
+            if nu > step * th:
+                bn[ix] = (1.0 - step * th / nu) * u[ix]
+        tn = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * tk * tk))
+        zk = bn + ((tk - 1.0) / tn) * (bn - b)
+        if np.max(np.abs(bn - b)) <= tol * max(1.0, float(np.max(np.abs(b)))):
+            b = bn; break
+        b, tk = bn, tn
+    w = b / sd
+    w_full[cols] = w
+    return w_full, y0 - float((w * mu).sum())
+
+
+def _agl_single_child_lag1(
+    reduced_space: np.ndarray,
+    *,
+    node_count: int,
+    child_node: int,
+    T: int,
+    lambda_a: float,
+    dependence_threshold: float,
+    group_size: int,
+    gamma: float = 1.0,
+    fit_intercept: bool = True,
+):
+    """Sparse lag-1 parents of ONE child node by the adaptive group lasso (groups = variable blocks of `group_size` columns)."""
+    n_rows = reduced_space.shape[0]
+    if n_rows % T != 0:
+        raise ValueError(f"reduced_space rows ({n_rows}) not divisible by T ({T}).")
+    R = n_rows // T
+    Xall = reduced_space.astype(float)
+    idx = np.arange(R * T).reshape(R, T)
+    src = idx[:, :-1].ravel()
+    dst = idx[:, 1:].ravel()
+    X = Xall[src, :]
+    y = Xall[dst, child_node]
+    blk = np.arange(node_count) // int(group_size)
+    w, _ = _agl_fit(X, y, np.arange(node_count), blk, lam=float(lambda_a), gamma=float(gamma),
+                    fit_intercept=bool(fit_intercept))
+    graph = np.empty((node_count, node_count, 2), dtype=object)
+    graph[:] = ""
+    val = np.zeros((node_count, node_count, 2), dtype=float)
+    for j in range(node_count):
+        if abs(w[j]) >= float(dependence_threshold):
+            graph[j, child_node, 1] = "-->"
+            val[j, child_node, 1] = w[j]
+    return graph, val
+
+
 def mv_CaStLe_GRANGER(
     data: np.ndarray,
     *,
@@ -2952,6 +3045,8 @@ def mv_CaStLe_GRANGER(
     dependence_threshold: float = 1e-4,
     strength_threshold: Optional[float] = None,
     fit_intercept: bool = True,          # ← ADD THIS
+    fit: str = "elastic_net",            # "elastic_net" (default) or "agl" (adaptive group lasso, groups = variable blocks)
+    agl_gamma: float = 1.0,
 ) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
 
     assert data.ndim == 4, "data must have 4 dimensions (variable_n, Y, X, T)"
@@ -3006,6 +3101,8 @@ def mv_CaStLe_GRANGER(
             standardize=bool(standardize),
             refit_ridge=bool(refit_ridge),
             ridge_alpha=float(ridge_alpha),
+            agl_group_size=stencil_size if fit == "agl" else None,
+            agl_gamma=float(agl_gamma),
         )
         # merge into full matrices
         graph[:, child_node, 1] = g1[:, child_node, 1]
@@ -3038,3 +3135,173 @@ def mv_CaStLe_GRANGER(
     if return_reduced_space:
         return results, reduced_space
     return results
+
+
+# -----------------------------------------------------------------------------
+# Link strengths on a common scale (optional): refit and effect
+# -----------------------------------------------------------------------------
+def refit_link_strengths(
+    data: np.ndarray,
+    graph: np.ndarray,
+    val_matrix: np.ndarray,
+    *,
+    radius: int = 1,
+    y_ascending: bool = True,
+    dependencies_wrap: bool = False,
+    child_variable: Optional[int] = None,
+    cond_max: float = 1e8,
+    ridge_alpha: float = 1e-2,
+) -> np.ndarray:
+    """Replace the strengths of the selected lag-1 links by standardized OLS refit coefficients.
+
+    Used by get_mcastle_box(strength_mode="refit") so that "causal strength" means
+    the same thing for every engine (Elastic-Net/Granger, PCMCI, DYNOTEARS):
+    for each child center node, the parents selected by the engine
+    (graph[:, child, 1] == "-->") are refit by least squares of the child at t on
+    those parents at t-1, on the same encoded design (get_MV_reduced_space;
+    t-1 -> t pairs within each cell block, as in _lasso_single_child_lag1),
+    with an intercept. Coefficients are standardized: beta_j * sd(x_j) / sd(y).
+    If the standardized design is ill-conditioned (cond > cond_max) or rank
+    deficient, ridge (alpha=ridge_alpha) on the standardized design is used.
+    Signs come from the refit. The graph (selection) is not changed; only
+    val_matrix[:, child, 1] entries of selected links are replaced.
+    """
+    data = np.asarray(data, dtype=float)
+    reduced_space = get_MV_reduced_space(
+        data=data, dependencies_wrap=dependencies_wrap, y_ascending=y_ascending, radius=int(radius)
+    ).astype(float)
+    T = int(data.shape[-1])
+    n_rows, node_count = reduced_space.shape
+    if n_rows % T != 0:
+        raise ValueError(f"reduced_space rows ({n_rows}) not divisible by T ({T}).")
+    R = n_rows // T
+    idx = np.arange(R * T).reshape(R, T)
+    src = idx[:, :-1].ravel()
+    dst = idx[:, 1:].ravel()
+    X_all = reduced_space[src, :]
+
+    stencil_size = (2 * int(radius) + 1) ** 2
+    center_index = stencil_size // 2
+    possible_children = list(range(center_index, node_count, stencil_size))
+    if child_variable is not None:
+        children = [possible_children[int(child_variable) - 1]]
+    else:
+        children = possible_children
+
+    val_new = np.array(val_matrix, dtype=float, copy=True)
+    for c in children:
+        parents = np.where(graph[:, c, 1] == "-->")[0]
+        if parents.size == 0:
+            continue
+        y = reduced_space[dst, c]
+        X = X_all[:, parents]
+        sx = X.std(axis=0)
+        sy = y.std()
+        if sy < 1e-12:
+            val_new[parents, c, 1] = 0.0
+            continue
+        ok = sx > 1e-12
+        Z = np.zeros_like(X)
+        Z[:, ok] = (X[:, ok] - X[:, ok].mean(axis=0)) / sx[ok]
+        yz = (y - y.mean()) / sy
+        beta = np.zeros(parents.size)
+        if ok.any():
+            Zok = Z[:, ok]
+            if np.linalg.matrix_rank(Zok) < Zok.shape[1] or np.linalg.cond(Zok) > cond_max:
+                from sklearn.linear_model import Ridge
+                b = Ridge(alpha=float(ridge_alpha), fit_intercept=True).fit(Zok, yz).coef_
+            else:
+                b = np.linalg.lstsq(Zok, yz, rcond=None)[0]
+            beta[ok] = b
+        val_new[parents, c, 1] = beta
+    return val_new
+
+
+def effect_link_strengths(
+    data: np.ndarray,
+    graph: np.ndarray,
+    val_matrix: np.ndarray,
+    *,
+    radius: int = 1,
+    y_ascending: bool = True,
+    dependencies_wrap: bool = False,
+    child_variable: Optional[int] = None,
+    estimator: str = "linear",
+    knn_k: Optional[int] = None,
+    cond_max: float = 1e8,
+    ridge_alpha: float = 1e-2,
+) -> np.ndarray:
+    """Signed effect strengths of the selected lag-1 parents (opt-in; strength_mode="effect").
+
+    For each child centre node c with selected parents P = {j : graph[j, c, 1] == "-->"}: the child at t and the
+    parents at t-1 (pairs within each cell block, as refit_link_strengths) are standardized (mean 0, SD 1) and
+    the child is regressed on ALL selected parents with f (estimator="linear": least squares, ridge fallback as in
+    refit_link_strengths; estimator="knn": sklearn KNeighborsRegressor, k = knn_k or clip(round(sqrt(n)), 5, 50),
+    uniform weights, a nonparametric estimator for nonlinear conditional-independence tests).
+    The strength of parent j is the average effect on the standardized child of an intervention that sets the
+    standardized parent from its mean to +1 SD, the other selected parents (the back-door adjustment set: the
+    lag-1 parents of the child) averaged over their observed values:
+
+        s_j = mean_i f(z_i with z_ij := +1) - mean_i f(z_i with z_ij := 0).
+
+    For a linear f this is exactly the standardized coefficient, i.e. the "refit" value. Signs come from f; the
+    graph is not changed; only val_matrix[:, c, 1] of selected links is replaced.
+    """
+    data = np.asarray(data, dtype=float)
+    reduced_space = get_MV_reduced_space(
+        data=data, dependencies_wrap=dependencies_wrap, y_ascending=y_ascending, radius=int(radius)
+    ).astype(float)
+    T = int(data.shape[-1])
+    n_rows, node_count = reduced_space.shape
+    if n_rows % T != 0:
+        raise ValueError(f"reduced_space rows ({n_rows}) not divisible by T ({T}).")
+    R = n_rows // T
+    idx = np.arange(R * T).reshape(R, T)
+    src = idx[:, :-1].ravel()
+    dst = idx[:, 1:].ravel()
+    X_all = reduced_space[src, :]
+    stencil_size = (2 * int(radius) + 1) ** 2
+    center_index = stencil_size // 2
+    possible_children = list(range(center_index, node_count, stencil_size))
+    children = [possible_children[int(child_variable) - 1]] if child_variable is not None else possible_children
+    if estimator not in ("linear", "knn"):
+        raise ValueError(f"estimator must be 'linear' or 'knn', got {estimator!r}")
+
+    val_new = np.array(val_matrix, dtype=float, copy=True)
+    for c in children:
+        parents = np.where(graph[:, c, 1] == "-->")[0]
+        if parents.size == 0:
+            continue
+        y = reduced_space[dst, c]
+        X = X_all[:, parents]
+        sx, sy = X.std(axis=0), y.std()
+        if sy < 1e-12:
+            val_new[parents, c, 1] = 0.0
+            continue
+        ok = sx > 1e-12
+        Z = np.zeros_like(X)
+        Z[:, ok] = (X[:, ok] - X[:, ok].mean(axis=0)) / sx[ok]
+        yz = (y - y.mean()) / sy
+        Zok = Z[:, ok]
+        if estimator == "linear":
+            if np.linalg.matrix_rank(Zok) < Zok.shape[1] or np.linalg.cond(Zok) > cond_max:
+                from sklearn.linear_model import Ridge
+                rg = Ridge(alpha=float(ridge_alpha), fit_intercept=True).fit(Zok, yz)
+                b, f0 = rg.coef_, float(rg.intercept_)
+            else:
+                b = np.linalg.lstsq(Zok, yz, rcond=None)[0]
+                f0 = 0.0
+            predict = lambda A: A @ b + f0
+        else:
+            from sklearn.neighbors import KNeighborsRegressor
+            k = int(knn_k) if knn_k else int(np.clip(round(np.sqrt(len(yz))), 5, 50))
+            k = max(1, min(k, len(yz)))
+            predict = KNeighborsRegressor(n_neighbors=k, weights="uniform").fit(Zok, yz).predict
+        beta = np.zeros(parents.size)
+        for a, col in enumerate(np.where(ok)[0]):
+            A1, A0 = Zok.copy(), Zok.copy()
+            A1[:, a] = 1.0
+            A0[:, a] = 0.0
+            beta[col] = float(np.mean(predict(A1)) - np.mean(predict(A0)))
+        val_new[parents, c, 1] = beta
+    return val_new

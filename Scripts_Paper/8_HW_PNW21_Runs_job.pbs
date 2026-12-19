@@ -17,7 +17,7 @@ conda activate castle
 WORKDIR="/glade/u/home/jhayron/Causality_CaStLe/PaperCausalBTs/Scripts_Paper"
 cd "$WORKDIR"
 
-OUTDIR="/glade/derecho/scratch/jhayron/DataCaStLeBTs/Results_HW_PNW21_v3"
+OUTDIR="/glade/derecho/scratch/jhayron/DataCaStLeBTs/Results_HW_PNW21_extra_vars"
 SCRIPT="8_HW_PNW21_Runs_v2.py"
 LOGDIR="${OUTDIR}/logs"
 
@@ -40,6 +40,10 @@ python -u "${SCRIPT}" \
   --n-members 30 \
   --nproc 120 \
   --start-method fork \
-  --continue-if-exists | tee -a "${LOGDIR}/run_${PBS_JOBID}.log"
+  --continue-if-exists \
+  --force-prob-rule linear \
+  --extra-vars t2m \
+  --extra-path /glade/derecho/scratch/jhayron/DataCaStLeBTs/JointFiles \
+  --decoy-pool /glade/derecho/scratch/jhayron/DataCaStLeBTs/JointFiles/decoy_pool | tee -a "${LOGDIR}/run_${PBS_JOBID}.log"
 
 echo "Finished at: $(date)"

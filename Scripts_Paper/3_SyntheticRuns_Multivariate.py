@@ -126,6 +126,52 @@ def build_dataarray(var_name, arr, time_coord, ys, xs):
     )
 
 
+def _drive_decoy(X, nz, T, phi, beta, rectified=False):
+    """D[t] = phi D[t-1] + beta f(X[t-1]) + nz[t]; f = identity or rectified max(X - 0.5, 0)."""
+    D = np.zeros_like(nz, dtype=np.float32)
+    D[0] = nz[0]
+    for t in range(1, T):
+        x = np.maximum(X[t - 1] - 0.5, 0.0) if rectified else X[t - 1]
+        D[t] = float(phi) * D[t - 1] + float(beta) * x + nz[t]
+    return D
+
+
+def build_extra_vars(A, B, C, time_coord, ys, xs, T, extra_mix, *, seed, clip_to_positive=True,
+                     decoy_phi=0.8, decoy_beta=0.8, decoy_sigma=0.1):
+    """Additional candidate variables, appended after A, B, C in the given order (types may repeat):
+    "typical"   independent field with the median statistics of A, B, C and no lagged links (Z<k>),
+    "response"  driven by the target B at lag 1 (R<k>_B),
+    "nonlinear" rectified driver A (k even) or C (k odd) at lag 1 (Q<k>_A/C).
+    Response and nonlinear variables: D[t] = phi D[t-1] + beta f(X[t-1]) + AR(1) noise (phi 0.8, sigma decoy_sigma)."""
+    out, info, cnt = [], [], {}
+    for typ in extra_mix:
+        k = cnt.get(typ, 0)
+        cnt[typ] = k + 1
+        if typ == "typical":
+            sys.path.insert(0, str(PROJECT_ROOT / "data_processing"))
+            import typical_field
+            tg = typical_field.typical_targets([np.asarray(A), np.asarray(B), np.asarray(C)])
+            arr = typical_field.typical_field(tg, typical_field.typical_seed(4, 100 + k))
+            name = f"Z{k + 1}"
+        elif typ in ("response", "nonlinear"):
+            off = {"response": 700, "nonlinear": 600}[typ]
+            nz = make_spatiotemporal_ar1_noise(A.shape, phi=0.8, sigma=float(decoy_sigma),
+                                               rng=np.random.default_rng(seed + off + k))
+            if typ == "response":
+                X, rect, name = B, False, f"R{k + 1}_B"
+            else:
+                drv = "A" if k % 2 == 0 else "C"
+                X, rect, name = (A if drv == "A" else C), True, f"Q{k + 1}_{drv}"
+            arr = _drive_decoy(X, nz, T, decoy_phi, decoy_beta, rect)
+            if clip_to_positive:
+                arr = np.clip(arr, 0.0, None)
+        else:
+            raise ValueError(f"extra_mix type {typ!r}")
+        out.append(build_dataarray(name, arr, time_coord, ys, xs))
+        info.append((name, typ))
+    return out, info
+
+
 def build_multivariate_case(
     alpha_mix=0.6,
     T=40,
@@ -143,6 +189,10 @@ def build_multivariate_case(
     sigma_B=0.10,
     clip_to_positive=True,
     seed=GLOBAL_SEED,
+    extra_mix=None,
+    decoy_phi=0.8,
+    decoy_beta=0.8,
+    decoy_sigma=0.1,
 ):
     time_coord = pd.date_range("2001-01-01", periods=T, freq="D")
 
@@ -226,11 +276,19 @@ def build_multivariate_case(
     full_data_B = build_dataarray("B", B, time_coord, ys, xs)
     full_data_C = build_dataarray("C", C, time_coord, ys, xs)
 
-    full_data_run = xr.concat([full_data_A, full_data_B, full_data_C], dim="var")
+    extra_list, extra_info = [], []
+    if extra_mix:
+        extra_list, extra_info = build_extra_vars(
+            A, B, C, time_coord, ys, xs, T, extra_mix, seed=seed, clip_to_positive=clip_to_positive,
+            decoy_phi=decoy_phi, decoy_beta=decoy_beta, decoy_sigma=decoy_sigma,
+        )
+
+    full_data_run = xr.concat([full_data_A, full_data_B, full_data_C] + extra_list, dim="var")
     full_data_run = full_data_run.rename({"y": "lat", "x": "lon"})
     date_end = str(time_coord[-1].date())
 
     case = dict(
+        extra_vars=extra_info,
         full_data_run=full_data_run,
         A=A,
         B=B,
@@ -382,7 +440,9 @@ def run_ensemble(case, base_params, M=30, seed=123):
         p["starting_lat"] = float(case["event"][0])
         p["starting_lon"] = float(case["event"][1])
 
-        np.random.seed(int(rng_local.integers(0, 2_000_000_000)))
+        member_seed = int(rng_local.integers(0, 2_000_000_000))
+        np.random.seed(member_seed)
+        p["seed"] = member_seed  # seeds the cluster selection in run_track
         t0 = time.perf_counter()
 
         try:
@@ -792,6 +852,72 @@ def summarize_against_truth(case, summary):
     return pd.DataFrame([row])
 
 
+def summarize_all_vars(case, ensemble_out, params):
+    """Metrics over all p variables (summarize_ensemble only counts variables 1-3); used when variables are added."""
+    xs, ys = case["xs"], case["ys"]
+    names = [str(v) for v in case["full_data_run"]["var"].values]
+    nv = len(names)
+    types = ["cause", "target", "cause"] + [t for _, t in case.get("extra_vars", [])]
+    dens = np.zeros(nv)
+    end_counts = np.zeros(nv)
+    T = int(case["T"])
+    truth = {1: case["centers_A"], 3: case["centers_C"]}
+    errs, elapsed, full = [], [], []
+    for m in ensemble_out["members"]:
+        if not m["ok"] or len(m["parents"]) == 0:
+            continue
+        c = np.asarray(m["centers"], float); pa = np.asarray(m["parents"], int)
+        elapsed.append(float(m["elapsed_sec"])); full.append(len(c) == int(params["n_steps_time"]) + 1)
+        for v in range(1, nv + 1):
+            mask = pa == v
+            if mask.any():
+                dens[v - 1] += _accumulate_density_box(np.zeros((len(ys), len(xs))), xs, ys, c[mask],
+                                                       float(params["box_size"])).sum()
+        end_counts[pa[-1] - 1] += 1
+        for kstep in range(1, len(pa)):
+            v = int(pa[kstep]); ti = T - 1 - kstep
+            if v in truth and ti >= 0:
+                errs.append(float(np.hypot(*(c[kstep] - truth[v][ti]))))
+    tot = dens.sum()
+    a = float(case["alpha_mix"])
+    d13 = dens[0] + dens[2]
+    e13 = end_counts[0] + end_counts[2]
+    box = tst.get_data_mcastle(list(case["event"]), float(params["box_size"]),
+                               [case["full_data_run"].sel(var=v).isel(time=slice(0, int(pd.to_timedelta(params["timewindow"]) / pd.to_timedelta(params["timeres"]))))
+                                for v in case["full_data_run"]["var"].values])
+    r = int(params["radius"]); _, ny, nx, tw = box.shape
+    n_samples = max(ny - 2 * r, 0) * max(nx - 2 * r, 0) * (tw - 1)
+    n_features = nv * (2 * r + 1) ** 2
+    row = {
+        "t7_p": nv,
+        "t7_n_noise": types.count("noise"), "t7_n_decoy": types.count("decoy"), "t7_n_moving": types.count("moving"),
+        "t7_share_density_v1v3": float(d13 / tot) if tot > 0 else np.nan,
+        "t7_share_density_target": float(dens[1] / tot) if tot > 0 else np.nan,
+        "t7_share_density_noise": float(sum(dens[i] for i, t in enumerate(types) if t == "noise") / tot) if tot > 0 else np.nan,
+        "t7_share_density_decoy": float(sum(dens[i] for i, t in enumerate(types) if t == "decoy") / tot) if tot > 0 else np.nan,
+        "t7_share_density_moving": float(sum(dens[i] for i, t in enumerate(types) if t == "moving") / tot) if tot > 0 else np.nan,
+        "t7_alpha_rec_density_13": float(dens[0] / d13) if d13 > 0 else np.nan,
+        "t7_alpha_abs_err_density_13": float(abs(dens[0] / d13 - a)) if d13 > 0 else np.nan,
+        "t7_share_end_v1v3": float(e13 / end_counts.sum()) if end_counts.sum() > 0 else np.nan,
+        "t7_alpha_rec_end_13": float(end_counts[0] / e13) if e13 > 0 else np.nan,
+        "t7_alpha_abs_err_end_13": float(abs(end_counts[0] / e13 - a)) if e13 > 0 else np.nan,
+        "t7_track_error_mean": float(np.mean(errs)) if errs else np.nan,
+        "t7_track_error_median": float(np.median(errs)) if errs else np.nan,
+        "t7_completion_rate": float(np.mean(full)) if full else 0.0,
+        "t7_sec_per_traj": float(np.mean(elapsed)) if elapsed else np.nan,
+        "t7_n_samples": int(n_samples), "t7_n_features": int(n_features),
+        "t7_samples_per_feature": float(n_samples / n_features),
+    }
+    for i, nm in enumerate(names):
+        row[f"t7_density_{nm}"] = float(dens[i])
+    for typ in ("response", "delayed", "nonlinear", "typical"):
+        if typ in types:
+            row[f"t7_n_{typ}"] = types.count(typ)
+            row[f"t7_share_density_{typ}"] = (float(sum(dens[i] for i, t in enumerate(types) if t == typ) / tot)
+                                              if tot > 0 else np.nan)
+    return row
+
+
 def _safe_corr(a, b):
     a = np.asarray(a, dtype=float)
     b = np.asarray(b, dtype=float)
@@ -1038,8 +1164,14 @@ def save_ensemble_bundle(bundle, bundles_dir: Path):
 # -----------------------------------------------------------------------------
 # Evaluate one configuration across all prescribed mixture strengths
 # -----------------------------------------------------------------------------
-def evaluate_trial_across_alphas_full(trial_id, trial, alpha_grid=ALPHA_MIX_GRID, M=30, seed=SEARCH_SEED):
+def evaluate_trial_across_alphas_full(trial_id, trial, alpha_grid=ALPHA_MIX_GRID, M=30, seed=SEARCH_SEED,
+                                      extra_vars=None, strength_mode="native", grouping="dbscan"):
     params = build_params_from_trial_multivar(trial)
+    if strength_mode != "native":
+        params["strength_mode"] = str(strength_mode)
+    if grouping != "dbscan":
+        params["grouping"] = str(grouping)
+    extra_vars = dict(extra_vars or {})
 
     rows_alpha = []
     rows_members = []
@@ -1051,6 +1183,7 @@ def evaluate_trial_across_alphas_full(trial_id, trial, alpha_grid=ALPHA_MIX_GRID
             T=40,
             N_inject=8,
             seed=GLOBAL_SEED,
+            **extra_vars,
         )
 
         ensemble_out = run_ensemble(
@@ -1072,6 +1205,12 @@ def evaluate_trial_across_alphas_full(trial_id, trial, alpha_grid=ALPHA_MIX_GRID
             "estimated_alpha_end": row["end_frac_var1"],
             "estimated_alpha_density": row["density_frac_var1"],
         }
+        if extra_vars.get("extra_mix"):
+            row_alpha.update(summarize_all_vars(case, ensemble_out, params))
+        if strength_mode != "native":
+            row_alpha["strength_mode"] = str(strength_mode)
+        if grouping != "dbscan":
+            row_alpha["grouping"] = str(grouping)
         rows_alpha.append(row_alpha)
 
         dfm = summary["df_members"].copy()
@@ -1163,7 +1302,8 @@ def evaluate_trial_across_alphas_full(trial_id, trial, alpha_grid=ALPHA_MIX_GRID
 # -----------------------------------------------------------------------------
 # Multiprocessing wrapper for one hyperparameter configuration
 # -----------------------------------------------------------------------------
-def evaluate_trial_worker(job, alpha_grid=ALPHA_MIX_GRID, M=30, seed=SEARCH_SEED):
+def evaluate_trial_worker(job, alpha_grid=ALPHA_MIX_GRID, M=30, seed=SEARCH_SEED,
+                          extra_vars=None, strength_mode="native", grouping="dbscan"):
     trial_id, trial = job
     t0 = time.perf_counter()
 
@@ -1174,6 +1314,9 @@ def evaluate_trial_worker(job, alpha_grid=ALPHA_MIX_GRID, M=30, seed=SEARCH_SEED
             alpha_grid=alpha_grid,
             M=M,
             seed=seed,
+            extra_vars=extra_vars,
+            strength_mode=strength_mode,
+            grouping=grouping,
         )
 
         trial_row = out["trial_row"]
@@ -1259,6 +1402,22 @@ def parse_args():
     parser.add_argument("--ensemble-size", type=int, default=30, help="Ensemble members per alpha_mix")
     parser.add_argument("--seed", type=int, default=SEARCH_SEED, help="Search seed")
     parser.add_argument("--flush-every", type=int, default=10, help="Write snapshot every N completed trials")
+    parser.add_argument("--alpha-grid", type=float, nargs="+", default=None,
+                        help="alpha_mix values (default: ALPHA_MIX_GRID)")
+    parser.add_argument("--trial-ids", type=int, nargs="+", default=None,
+                        help="Run only these trial ids of the drawn configurations (default: all)")
+    parser.add_argument("--force-prob-rule", type=str, default=None, choices=["linear", "softmax"],
+                        help="Set prob_rule on every drawn configuration after the draws (draws unchanged)")
+    parser.add_argument("--strength-mode", type=str, default="native", choices=["native", "refit"],
+                        help="Link-strength definition passed to run_track")
+    parser.add_argument("--grouping", type=str, default="dbscan",
+                        choices=["dbscan", "strongest", "variable_sign", "sectors8", "kmeans"],
+                        help="Winner grouping passed to run_track (default dbscan)")
+    parser.add_argument("--extra-mix", type=str, nargs="+", default=None, choices=["typical", "response", "nonlinear"],
+                        help="Variables added after A, B, C, in this order (see build_extra_vars)")
+    parser.add_argument("--decoy-phi", type=float, default=0.8, help="Memory coefficient of the added response and nonlinear variables")
+    parser.add_argument("--decoy-beta", type=float, default=0.8, help="Coupling coefficient of the added response and nonlinear variables")
+    parser.add_argument("--decoy-sigma", type=float, default=0.1, help="Noise sigma of the added response and nonlinear variables")
     return parser.parse_args()
 
 
@@ -1282,6 +1441,16 @@ def main():
     summary_path = outdir / "run_summary.json"
 
     all_jobs = build_multivar_jobs(n_trials=args.n_trials, seed=args.seed)
+    if args.force_prob_rule:
+        for _, trial in all_jobs:
+            trial["prob_rule"] = args.force_prob_rule
+    if args.trial_ids:
+        all_jobs = [j for j in all_jobs if int(j[0]) in set(args.trial_ids)]
+    alpha_grid = args.alpha_grid or ALPHA_MIX_GRID
+    extra_vars_run = {}
+    if args.extra_mix:
+        extra_vars_run = dict(extra_mix=list(args.extra_mix), decoy_phi=args.decoy_phi,
+                              decoy_beta=args.decoy_beta, decoy_sigma=args.decoy_sigma)
 
     completed_ids, existing_job_rows = load_completed_trial_ids(jobs_jsonl)
     pending_jobs = filter_pending_trials(all_jobs, completed_ids)
@@ -1295,7 +1464,11 @@ def main():
         "n_workers": int(args.n_workers),
         "ensemble_size": int(args.ensemble_size),
         "flush_every": int(args.flush_every),
-        "alpha_mix_grid": [float(x) for x in ALPHA_MIX_GRID],
+        "alpha_mix_grid": [float(x) for x in alpha_grid],
+        **({"extra_mix": list(args.extra_mix), "decoy_phi": args.decoy_phi, "decoy_beta": args.decoy_beta,
+            "decoy_sigma": args.decoy_sigma} if args.extra_mix else {}),
+        "strength_mode": args.strength_mode,
+        **({} if args.grouping == "dbscan" else {"grouping": args.grouping}),
         "n_total_trials": len(all_jobs),
         "n_completed_trials_found_at_start": len(completed_ids),
         "n_pending_trials_at_start": len(pending_jobs),
@@ -1360,9 +1533,12 @@ def main():
             ex.submit(
                 evaluate_trial_worker,
                 job,
-                ALPHA_MIX_GRID,
+                alpha_grid,
                 args.ensemble_size,
                 args.seed,
+                extra_vars_run,
+                args.strength_mode,
+                args.grouping,
             )
             for job in pending_jobs
         ]
