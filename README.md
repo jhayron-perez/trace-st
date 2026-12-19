@@ -173,7 +173,7 @@ Important modeling parameters include:
 - `radius`, which sets the maximum one-step spatial displacement represented by the stencil;
 - `cd_method` and `cd_kwargs`, which define the local causal graph estimator;
 - `eps_dbscan` and `min_samples_dbscan`, which control directional parent grouping; and
-- `montecarlo`, `prob_rule`, and `beta_softmax`, which control probabilistic pathway sampling at a fixed parameter configuration.
+- `montecarlo`, `prob_rule` (`"linear"` by default, or `"softmax"` with `beta_softmax`), and `seed`, which control probabilistic pathway sampling at a fixed parameter configuration.
 
 Choose these values from the temporal resolution, grid spacing, propagation speed, and characteristic scales of the physical process—not solely by numerical optimization.
 
@@ -186,6 +186,8 @@ Tutorials/                 Synthetic and real-data introductory notebooks,
                            including the processed three-variable PNW21 input
 Scripts_Paper/             Synthetic and case-study analysis workflows used
                            for the manuscript figures
+data_processing/           Generation of the added input fields used in the
+                           final analyses
 trace-st.yml                Reproducible Conda environment
 pyproject.toml              Package metadata and pip dependencies
 ```
